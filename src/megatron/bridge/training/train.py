@@ -404,6 +404,12 @@ def train(
         else:
             pre_hook_enabled = True
 
+    # A registered measurement step can instrument the real schedule before the
+    # first update; ordinary Bridge recipes have no dependency on the harness.
+    instrument = getattr(forward_step_func, "instrument_train_step", None)
+    if instrument is not None:
+        wrapped_train_step = instrument(wrapped_train_step, global_state, model, optimizer, pg_collection)
+
     # Run training iterations till done.
     while global_state.train_state.step < train_config.train_iters:
         # Handle profiling for this step
