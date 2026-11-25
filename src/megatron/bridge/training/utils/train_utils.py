@@ -1319,7 +1319,7 @@ def training_log(
         log_string += " consumed samples: {:12d} |".format(global_state.train_state.consumed_train_samples)
         if global_state.train_state.skipped_train_samples > 0:
             log_string += " skipped samples: {:12d} |".format(global_state.train_state.skipped_train_samples)
-        log_string += " elapsed time per iteration (ms): {:.1f} |".format(elapsed_time_per_iteration * 1000.0)
+        log_string += " elapsed time per iteration (ms): {:.6f} |".format(elapsed_time_per_iteration * 1000.0)
 
         if num_flops is not None and logger_config.log_throughput:
             log_string += f" throughput per GPU (TFLOP/s/GPU): {per_gpu_tf:.1f} |"
