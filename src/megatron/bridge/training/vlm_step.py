@@ -40,7 +40,8 @@ from megatron.bridge.training.utils.pg_utils import get_pg_collection
 _VISUAL_PAYLOAD_FIELDS = frozenset(("pixel_values", "pixel_values_videos"))
 _PACKED_SEQ_DEVICE_KEYS = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
 _PACKED_SEQ_HOST_KEYS = ("max_seqlen_q", "max_seqlen_kv")
-_PACKED_SEQ_PARAM_KEYS = (*_PACKED_SEQ_DEVICE_KEYS, *_PACKED_SEQ_HOST_KEYS, "total_tokens")
+_PACKED_SEQ_CPU_MIRROR_KEYS = ("cu_seqlens_q_cpu", "cu_seqlens_kv_cpu")
+_PACKED_SEQ_PARAM_KEYS = (*_PACKED_SEQ_DEVICE_KEYS, *_PACKED_SEQ_HOST_KEYS, *_PACKED_SEQ_CPU_MIRROR_KEYS, "total_tokens")
 
 
 def _unwrap_forward_module(model: Any) -> Any:
@@ -158,6 +159,22 @@ def get_batch_from_iterator(
             _batch_required_keys[key] = val.cpu() if val is not None else None
         else:
             _batch_required_keys[key] = None
+
+    # Preserve CPU mirrors of physical cu_seqlens before/without D2H so hybrid GDN layers
+    # can validate boundaries on CPU and pass cu_seqlens_cpu to FLA inside CUDA graphs.
+    if "cu_seqlens_q" in batch:
+        cu_q_src = batch.get("cu_seqlens_q_padded")
+        if cu_q_src is None:
+            cu_q_src = batch.get("cu_seqlens_q")
+        cu_kv_src = batch.get("cu_seqlens_kv_padded")
+        if cu_kv_src is None:
+            cu_kv_src = batch.get("cu_seqlens_kv")
+        if cu_kv_src is None:
+            cu_kv_src = cu_q_src
+        if isinstance(cu_q_src, torch.Tensor) and cu_q_src.device.type == "cpu":
+            _batch_required_keys["cu_seqlens_q_cpu"] = cu_q_src.detach().squeeze().contiguous()
+        if isinstance(cu_kv_src, torch.Tensor) and cu_kv_src.device.type == "cpu":
+            _batch_required_keys["cu_seqlens_kv_cpu"] = cu_kv_src.detach().squeeze().contiguous()
 
     return _batch_required_keys
 
@@ -302,9 +319,19 @@ def forward_step(
         # total_tokens drives seq_idx computation in PackedSeqParams.__post_init__,
         # which is only needed for Mamba/hybrid SSM layers. Skip it for pure
         # transformer models to avoid per-step CUDA overhead.
+        total_seq_len = tokens.size(1) if tokens is not None else labels.size(1)
         if getattr(config, "is_hybrid_model", False):
-            packed_seq_params["total_tokens"] = tokens.size(1) if tokens is not None else labels.size(1)
-        forward_args["packed_seq_params"] = get_packed_seq_params(packed_seq_params)
+            packed_seq_params["total_tokens"] = total_seq_len
+        psp = get_packed_seq_params(packed_seq_params)
+        if getattr(config, "is_hybrid_model", False):
+            try:
+                from megatron.core.packed_seq_params import validate_and_prepare_gdn_packed_params
+            except ImportError:
+                validate_and_prepare_gdn_packed_params = None
+            if validate_and_prepare_gdn_packed_params is not None:
+                cp_size = pg_collection.cp.size() if pg_collection is not None and pg_collection.cp is not None else 1
+                validate_and_prepare_gdn_packed_params(psp, total_seq_len=total_seq_len, cp_size=cp_size)
+        forward_args["packed_seq_params"] = psp
 
     if loss_mask is not None:
         loss_mask = loss_mask.contiguous()

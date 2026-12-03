@@ -304,6 +304,15 @@ def get_packed_seq_params(batch: dict[str, PackedMetadataValue]) -> PackedSeqPar
                 if hasattr(PackedSeqParams, "cp_partition_mode")
                 else {}
             ),
+            # CPU mirrors for zero-D2H GDN/FLA packed validation when supported by MCore.
+            **(
+                {
+                    "cu_seqlens_q_cpu": _squeeze_metadata(batch.get("cu_seqlens_q_cpu")),
+                    "cu_seqlens_kv_cpu": _squeeze_metadata(batch.get("cu_seqlens_kv_cpu")),
+                }
+                if hasattr(PackedSeqParams, "cu_seqlens_q_cpu")
+                else {}
+            ),
         )
 
     cu_seqlens_padded = batch["cu_seqlens"].squeeze()
@@ -350,6 +359,15 @@ def get_packed_seq_params(batch: dict[str, PackedMetadataValue]) -> PackedSeqPar
                 if hasattr(PackedSeqParams, "cp_partition_mode")
                 else {}
             ),
+            # CPU mirrors for zero-D2H GDN/FLA packed validation when supported by MCore.
+            **(
+                {
+                    "cu_seqlens_q_cpu": _squeeze_metadata(batch.get("cu_seqlens_q_cpu")),
+                    "cu_seqlens_kv_cpu": _squeeze_metadata(batch.get("cu_seqlens_kv_cpu")),
+                }
+                if hasattr(PackedSeqParams, "cu_seqlens_q_cpu")
+                else {}
+            ),
         )
     else:
         return PackedSeqParams(
@@ -365,6 +383,15 @@ def get_packed_seq_params(batch: dict[str, PackedMetadataValue]) -> PackedSeqPar
                     "cp_partition_mode": batch.get("cp_partition_mode", "zigzag"),
                 }
                 if hasattr(PackedSeqParams, "cp_partition_mode")
+                else {}
+            ),
+            # CPU mirrors for zero-D2H GDN/FLA packed validation when supported by MCore.
+            **(
+                {
+                    "cu_seqlens_q_cpu": _squeeze_metadata(batch.get("cu_seqlens_q_cpu")),
+                    "cu_seqlens_kv_cpu": _squeeze_metadata(batch.get("cu_seqlens_kv_cpu")),
+                }
+                if hasattr(PackedSeqParams, "cu_seqlens_q_cpu")
                 else {}
             ),
         )
