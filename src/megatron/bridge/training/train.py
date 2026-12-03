@@ -836,7 +836,12 @@ def train(
                 callback_manager=callback_manager,
             )
 
-    _delete_cuda_graphs(cuda_graph_helper, model, optimizer)
+    _delete_cuda_graphs(
+        cuda_graph_helper,
+        model,
+        optimizer,
+        vision_cuda_graph_helper=vision_cuda_graph_helper,
+    )
 
     # Flush TensorBoard, WandB writers and one-logger.
     writer = global_state.tensorboard_logger
@@ -1890,6 +1895,7 @@ def _delete_cuda_graphs(
     cuda_graph_helper: TECudaGraphHelper | None,
     model: list[MegatronModule] | None = None,
     optimizer: MegatronOptimizer | None = None,
+    vision_cuda_graph_helper: TECudaGraphHelper | None = None,
 ):
     """
     Delete the CUDA graph object as they hold a reference to the some of the nccl buffers, thus blocking the
@@ -1901,6 +1907,7 @@ def _delete_cuda_graphs(
         cuda_graph_helper: The TECudaGraphHelper object.
         model: The list of model chunks (MegatronModule instances).
         optimizer: Optimizer whose gradient conversion may retain the training graph.
+        vision_cuda_graph_helper: Optional VisionTECudaGraphHelper object for vision encoder CUDA graphs.
     """
 
     print_rank_0("Deleting CUDA graphs")
@@ -1913,6 +1920,8 @@ def _delete_cuda_graphs(
     # delete_cuda_graphs() asserts. Mirrors the guard in upstream mcore training.py.
     if cuda_graph_helper is not None and cuda_graph_helper.graphs_created():
         cuda_graph_helper.delete_cuda_graphs()
+    if vision_cuda_graph_helper is not None and vision_cuda_graph_helper.graphs_created():
+        vision_cuda_graph_helper.delete_cuda_graphs()
 
     # Cleanup per-layer CUDA graphs owned by MCore CudaGraphManager (cuda_graph_impl="local").
     # TODO: Ideally, we should fix the delete_cuda_graphs() in MCore to maintain the recorded runners and clean them up properly.
