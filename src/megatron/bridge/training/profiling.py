@@ -16,6 +16,7 @@
 
 from pathlib import Path
 from typing import Optional
+import warnings
 
 import torch
 import torch.profiler
@@ -152,16 +153,32 @@ def initialize_pytorch_profiler(
     return prof
 
 
-def start_nsys_profiler(config: ProfilingConfig) -> TNvtxContext:
+def start_nsys_profiler(config: ProfilingConfig) -> Optional[TNvtxContext]:
     """Start CUDA profiler for nsys profiling.
 
     Args:
         config: Profiling configuration
 
     Returns:
-        NVTX context manager that must be passed to stop_nsys_profiler
+        NVTX context manager if ``emit_nvtx`` (or ``record_shapes``) is enabled, else ``None``.
     """
     torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStart())
+    use_emit_nvtx = bool(getattr(config, "emit_nvtx", False) or getattr(config, "record_shapes", False))
+    if not use_emit_nvtx:
+        return None
+    if (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+        and len(config.profile_ranks) > 0
+        and len(config.profile_ranks) < torch.distributed.get_world_size()
+    ):
+        warnings.warn(
+            "emit_nvtx is enabled on a subset of ranks "
+            f"(profile_ranks={config.profile_ranks}, world_size={torch.distributed.get_world_size()}); "
+            "this introduces asymmetric host overhead and artificial collective wait skew.",
+            stacklevel=2,
+        )
     if config.record_shapes:
         nvtx_context = torch.autograd.profiler.emit_nvtx(record_shapes=True)
     else:

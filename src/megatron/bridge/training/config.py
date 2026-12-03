@@ -813,6 +813,16 @@ class ProfilingConfig(MTrainProfilingConfig):
     enabled, with no further override required.
     """
 
+    emit_nvtx: bool = False
+    """Enter ``torch.autograd.profiler.emit_nvtx()`` when ``use_nsys_profiler=True``.
+
+    Defaults to ``False`` so nsys profiling captures symmetric CUPTI traces without
+    injecting per-op autograd NVTX overhead on only ``profile_ranks`` (which causes
+    22-25x rank-0 NVTX asymmetry and artificial NCCL wait skew under default
+    ``profile_ranks=[0]``). Set ``True`` only when autograd operator NVTX ranges are
+    explicitly required (ideally with ``profile_ranks=[]`` on all ranks).
+    """
+
     memory_snapshot_path: str = "/nemo_run/snapshot.pickle"
     """Path the per-rank pickle is written to (``_{rank}`` is inserted before
     the extension). Defaults to ``/nemo_run/snapshot.pickle`` so the file lands
