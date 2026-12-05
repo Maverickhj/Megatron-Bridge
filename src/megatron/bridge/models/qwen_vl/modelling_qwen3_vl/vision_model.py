@@ -21,7 +21,7 @@ from megatron.core import InferenceParams
 from megatron.core.models.common.vision_module.vision_module import VisionModule
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.enums import ModelType
+from megatron.core.transformer.enums import CudaGraphModule, ModelType
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from torch import nn
@@ -70,6 +70,52 @@ def _maybe_pad_vision_sequence_for_cuda_graph(
     return hidden_states, rotary_pos_emb, seq_len
 
 
+DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES = 128
+
+
+def _build_vision_cuda_graph_packed_seq_params(
+    grid_thw: torch.Tensor,
+    original_seq_len: int,
+    seq_len: int,
+    max_packed_seqs: int,
+    device: torch.device,
+) -> PackedSeqParams:
+    """Build fixed-capacity THD ``PackedSeqParams`` for vision CUDA graph execution.
+
+    Each temporal frame in ``grid_thw`` occupies its own contiguous THD segment so packed
+    images/frames never attend across boundaries. Any trailing padding ``[original_seq_len, seq_len)``
+    is isolated in an extra trailing segment (and zeroed/sliced out before the patch merger), while
+    unused capacity slots hold zero-length segments at ``seq_len``.
+    """
+    seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).to(
+        device=device, dtype=torch.int32
+    )
+    num_frames = int(seqlens.numel())
+    active_segments = num_frames + (1 if original_seq_len < seq_len else 0)
+    if active_segments > max_packed_seqs:
+        raise ValueError(
+            f"Vision packed segment count ({active_segments}) exceeds "
+            f"max_vision_cuda_graph_packed_sequences ({max_packed_seqs}). "
+            f"Increase max_vision_cuda_graph_packed_sequences in config or disable vision CUDA graphs."
+        )
+
+    cu_seqlens = torch.full((max_packed_seqs + 1,), seq_len, dtype=torch.int32, device=device)
+    cu_seqlens[0] = 0
+    if num_frames > 0:
+        cu_seqlens[1 : num_frames + 1] = seqlens.cumsum(dim=0, dtype=torch.int32)
+
+    return PackedSeqParams(
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        cu_seqlens_q_padded=cu_seqlens,
+        cu_seqlens_kv_padded=cu_seqlens,
+        qkv_format="thd",
+        max_seqlen_q=seq_len,
+        max_seqlen_kv=seq_len,
+        pad_between_seqs=False,
+    )
+
+
 def _vision_forward_packed_attention_setup(
     use_cuda_graph_padding: bool,
     hidden_states: torch.Tensor,
@@ -77,43 +123,123 @@ def _vision_forward_packed_attention_setup(
     seq_len: int,
     grid_thw: torch.Tensor,
     build_packed_seq_params: Callable[[torch.Tensor], PackedSeqParams],
+    max_packed_seqs: int = DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES,
 ) -> tuple[Optional[PackedSeqParams], Optional[torch.Tensor]]:
     """Return ``(packed_seq_params, attention_mask)`` for vision encoder forward.
 
-    When using CUDA graphs, packed sequence metadata (non-tensors) cannot be passed; use full
-    attention on a fixed-length padded sequence and optionally an additive mask to ignore padding.
+    When using vision TE CUDA graphs, keep ``qkv_format="thd"`` with fixed-capacity
+    ``cu_seqlens`` tensors so TE Flash/FusedAttention preserves exact per-image/frame
+    block-diagonal isolation with O(S) memory (avoiding both ``AttnMaskType.no_mask``
+    ignoring dense masks and O(S^2) unfused attention fallback).
 
     Args:
         use_cuda_graph_padding: Whether vision CUDA graph padding path is active.
         hidden_states: Vision hidden states after adding the batch dimension, shape ``[S, 1, H]``.
         original_seq_len: Sequence length before padding.
         seq_len: Sequence length after optional padding (equals ``hidden_states`` leading size).
-        grid_thw: Grid sizes per image/frame (used only when not using CUDA graph padding).
+        grid_thw: Grid sizes per image/frame.
         build_packed_seq_params: Callback to build :class:`PackedSeqParams` from ``grid_thw``.
+        max_packed_seqs: Fixed segment capacity for padded ``cu_seqlens`` in CUDA graph mode.
 
     Returns:
-        ``packed_seq_params`` (``None`` when using CUDA graph padding) and ``attention_mask``
-        (additive mask for padded CUDA graph runs, else ``None``).
+        ``packed_seq_params`` (fixed-capacity THD when using CUDA graph padding, else variable THD)
+        and ``attention_mask`` (``None``).
     """
     if use_cuda_graph_padding:
-        packed_seq_params = None
-        if original_seq_len < seq_len:
-            attention_mask = torch.ones(
-                (1, 1, seq_len, seq_len), dtype=hidden_states.dtype, device=hidden_states.device
-            )
-            attention_mask[:, :, :, original_seq_len:] = 0
-            attention_mask[:, :, original_seq_len:, :] = 0
-            attention_mask = (1.0 - attention_mask) * torch.finfo(hidden_states.dtype).min
-        else:
-            attention_mask = None
-        return packed_seq_params, attention_mask
+        packed_seq_params = _build_vision_cuda_graph_packed_seq_params(
+            grid_thw=grid_thw,
+            original_seq_len=original_seq_len,
+            seq_len=seq_len,
+            max_packed_seqs=max_packed_seqs,
+            device=hidden_states.device,
+        )
+        return packed_seq_params, None
 
     packed_seq_params = build_packed_seq_params(grid_thw)
     return packed_seq_params, None
 
 
 class Qwen3VLVisionTransformerLayer(Qwen3VLRotaryTransformerLayer):
-    """Keep vision graph wrappers separate from the language model's layers."""
+    """Keep vision graph wrappers separate from the language model's layers and
+    thread fixed-capacity THD ``cu_seqlens`` tensors through TE CUDA graph capture/replay."""
+
+    def _vision_cg_uses_thd_packed_inputs(self) -> bool:
+        return getattr(self.config, "cuda_graph_impl", None) == "transformer_engine" and (
+            not self.config.cuda_graph_modules or CudaGraphModule.attn in self.config.cuda_graph_modules
+        )
+
+    def _vision_cg_max_packed_seqs(self) -> int:
+        return int(
+            getattr(
+                self.config,
+                "max_vision_cuda_graph_packed_sequences",
+                DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES,
+            )
+            or DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES
+        )
+
+    def get_layer_static_inputs(self, seq_length: int, micro_batch_size: int) -> dict[str, torch.Tensor]:
+        """Reserve static rotary + fixed-capacity THD ``cu_seqlens`` inputs for vision TE CUDA graphs."""
+        inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
+        if not self._vision_cg_uses_thd_packed_inputs():
+            return inputs
+
+        self._vision_cg_seq_length = seq_length
+        inputs.pop("attention_mask", None)
+        max_packed = self._vision_cg_max_packed_seqs()
+        offsets = torch.zeros(
+            max_packed + 1,
+            dtype=torch.int32,
+            device=inputs["hidden_states"].device,
+        )
+        offsets[1:] = seq_length
+        for name in (
+            "cu_seqlens_q",
+            "cu_seqlens_kv",
+            "cu_seqlens_q_padded",
+            "cu_seqlens_kv_padded",
+        ):
+            inputs[name] = offsets.clone()
+        return inputs
+
+    def _reconstruct_packed_graph_inputs(self, kwargs):
+        """Rebuild vision THD ``PackedSeqParams`` inside TE CUDA graph capture."""
+        if "cu_seqlens_q" in kwargs and getattr(self, "_vision_cg_seq_length", None) is not None:
+            seq_len = self._vision_cg_seq_length
+            kwargs["packed_seq_params"] = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=kwargs.pop("cu_seqlens_q"),
+                cu_seqlens_kv=kwargs.pop("cu_seqlens_kv"),
+                cu_seqlens_q_padded=kwargs.pop("cu_seqlens_q_padded"),
+                cu_seqlens_kv_padded=kwargs.pop("cu_seqlens_kv_padded"),
+                max_seqlen_q=seq_len,
+                max_seqlen_kv=seq_len,
+                pad_between_seqs=False,
+            )
+            return
+        super()._reconstruct_packed_graph_inputs(kwargs)
+
+    def _te_cuda_graph_prepare_replay(self, hidden_states, *args, **kwargs):
+        """Unpack fixed-capacity vision THD ``cu_seqlens`` tensors before TE CUDA graph replay."""
+        packed = kwargs.get("packed_seq_params")
+        if packed is not None and self._vision_cg_uses_thd_packed_inputs():
+            max_packed = self._vision_cg_max_packed_seqs()
+            kwargs = dict(kwargs)
+            kwargs.pop("packed_seq_params")
+            for name in (
+                "cu_seqlens_q",
+                "cu_seqlens_kv",
+                "cu_seqlens_q_padded",
+                "cu_seqlens_kv_padded",
+            ):
+                offsets = getattr(packed, name)
+                if offsets is None or offsets.numel() != max_packed + 1:
+                    raise ValueError(
+                        f"Vision packed CUDA graph input '{name}' must have length "
+                        f"{max_packed + 1}, got {None if offsets is None else offsets.numel()}."
+                    )
+                kwargs[name] = offsets
+        return super()._te_cuda_graph_prepare_replay(hidden_states, *args, **kwargs)
 
 
 class Qwen3VLVisionModel(VisionModule):
@@ -305,6 +431,17 @@ class Qwen3VLVisionModel(VisionModule):
         # Default: calculate from num_position_embeddings
         return self.config.num_position_embeddings // (self.config.spatial_merge_size**2)
 
+    def _get_max_vision_packed_seqs(self) -> int:
+        """Get fixed segment capacity for vision THD CUDA graph ``cu_seqlens`` tensors."""
+        return int(
+            getattr(
+                self.config,
+                "max_vision_cuda_graph_packed_sequences",
+                DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES,
+            )
+            or DEFAULT_MAX_VISION_CUDA_GRAPH_PACKED_SEQUENCES
+        )
+
     def _uses_vision_cuda_graph(self) -> bool:
         """Check if vision encoder CUDA graphs are enabled."""
         return (
@@ -361,6 +498,7 @@ class Qwen3VLVisionModel(VisionModule):
             seq_len=seq_len,
             grid_thw=grid_thw,
             build_packed_seq_params=self.build_packed_seq_params,
+            max_packed_seqs=self._get_max_vision_packed_seqs(),
         )
         hidden_states, deepstack_feature_lists = self.decoder(
             hidden_states=hidden_states,

@@ -133,7 +133,17 @@ class Qwen3VLVisionTransformerBlock(TransformerBlock):
                         and hasattr(layer, "config")
                         and getattr(layer.config, "cuda_graph_impl", "none") == "transformer_engine"
                     )
-                    layer_packed_seq_params = None if layer_uses_te_cudagraph else packed_seq_params
+                    layer_packed_seq_params = (
+                        None
+                        if (
+                            layer_uses_te_cudagraph
+                            and not (
+                                hasattr(layer, "_vision_cg_uses_thd_packed_inputs")
+                                and layer._vision_cg_uses_thd_packed_inputs()
+                            )
+                        )
+                        else packed_seq_params
+                    )
                     with inner_fp8_context:
                         hidden_states, context = layer(
                             hidden_states,
@@ -348,7 +358,17 @@ class Qwen3VLVisionTransformerBlock(TransformerBlock):
                             and hasattr(layer, "config")
                             and getattr(layer.config, "cuda_graph_impl", "none") == "transformer_engine"
                         )
-                        layer_packed_seq_params = None if layer_uses_te_cudagraph else packed_seq_params
+                        layer_packed_seq_params = (
+                            None
+                            if (
+                                layer_uses_te_cudagraph
+                                and not (
+                                    hasattr(layer, "_vision_cg_uses_thd_packed_inputs")
+                                    and layer._vision_cg_uses_thd_packed_inputs()
+                                )
+                            )
+                            else packed_seq_params
+                        )
                         hidden_states, context = layer(
                             hidden_states,
                             attention_mask=attention_mask,

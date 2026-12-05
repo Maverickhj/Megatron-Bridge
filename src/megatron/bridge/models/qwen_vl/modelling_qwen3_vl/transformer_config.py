@@ -60,6 +60,8 @@ class Qwen3VLTransformerConfig(TransformerConfig):
     use_hf_vision_model: bool = False
     # Maximum sequence length for vision encoder CUDA graphs.
     max_vision_cuda_graph_seq_length: Optional[int] = None
+    # Fixed capacity (max packed frames + optional padding tail) for vision THD CUDA graph cu_seqlens.
+    max_vision_cuda_graph_packed_sequences: int = 128
 
 
 def _apply_vision_recompute_config(config: Qwen3VLTransformerConfig, megatron_config: TransformerConfig) -> None:
@@ -213,6 +215,11 @@ def get_vision_model_config(hf_config, megatron_config=None):
     # Propagate max vision CUDA graph sequence length from provider
     if megatron_config is not None and hasattr(megatron_config, "max_vision_cuda_graph_seq_length"):
         config.max_vision_cuda_graph_seq_length = megatron_config.max_vision_cuda_graph_seq_length
+    if (
+        megatron_config is not None
+        and getattr(megatron_config, "max_vision_cuda_graph_packed_sequences", None) is not None
+    ):
+        config.max_vision_cuda_graph_packed_sequences = megatron_config.max_vision_cuda_graph_packed_sequences
 
     if megatron_config is not None and hasattr(megatron_config, "use_cpu_initialization"):
         config.use_cpu_initialization = megatron_config.use_cpu_initialization
